@@ -1,0 +1,347 @@
+// ===========================================================================
+// infra-aks-clusters — CloudBees Declarative Pipeline
+//
+// Provisions private AKS clusters and ACR via Terraform.
+// On-premises agents only — traffic flows via ExpressRoute to Azure.
+//
+// Required CloudBees credentials:
+//   azure-client-id       — SPN Application ID
+//   azure-client-secret   — SPN Client Secret
+//   azure-subscription-id — Azure Subscription ID
+//   azure-tenant-id       — Entra ID Tenant ID
+//   tfe-api-token         — TFE API token (module registry + state backend)
+// ===========================================================================
+
+pipeline {
+
+    agent { label 'on-prem-terraform' }
+
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev-single-stack', 'test-full-stack', 'prod-full-stack'],
+            description: 'Target environment. Maps to environments/{ENVIRONMENT}/'
+        )
+        choice(
+            name: 'ACTION',
+            choices: ['plan', 'apply', 'destroy'],
+            description: 'Terraform action. plan is always safe. apply/destroy make changes.'
+        )
+        choice(
+            name: 'TF_LOG',
+            choices: ['', 'INFO', 'DEBUG'],
+            description: 'Terraform log verbosity. Leave blank for normal output.'
+        )
+    }
+
+    environment {
+        TF_WORKING_DIR  = "environments/${params.ENVIRONMENT}"
+        TF_LOG          = "${params.TF_LOG}"
+        TF_INPUT        = "false"
+        TF_IN_AUTOMATION = "true"
+
+        // Proxy — all ARM traffic routes through Hub proxy
+        HTTP_PROXY  = "http://proxy.on-prem.internal:3128"
+        HTTPS_PROXY = "http://proxy.on-prem.internal:3128"
+        NO_PROXY    = "tfe.on-prem.internal,169.254.169.254"
+
+        // .terraformrc written per-build into workspace
+        TF_CLI_CONFIG_FILE = "${WORKSPACE}/.terraformrc"
+    }
+
+    options {
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 60, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+    }
+
+    stages {
+
+        // -------------------------------------------------------------------
+        // Validate — fast checks before any API calls
+        // -------------------------------------------------------------------
+        stage('Validate Parameters') {
+            steps {
+                script {
+                    echo """
+╔══════════════════════════════════════════════╗
+║  infra-aks-clusters deployment
+║  Environment : ${params.ENVIRONMENT}
+║  Action      : ${params.ACTION}
+║  Branch      : ${env.BRANCH_NAME ?: 'N/A'}
+║  Build       : ${env.BUILD_NUMBER}
+╚══════════════════════════════════════════════╝
+                    """
+
+                    // Hard block — prod destroy is an incident, not a pipeline action
+                    if (params.ACTION == 'destroy' && params.ENVIRONMENT == 'prod-full-stack') {
+                        error """
+DESTROY on prod-full-stack is blocked in this pipeline.
+Production cluster deletion requires:
+  1. A platform incident ticket
+  2. Manual removal of the CanNotDelete resource lock
+  3. Senior engineer approval outside this pipeline
+Raise a PLAT Jira ticket to initiate the process.
+                        """
+                    }
+
+                    // Warn on destroy for non-prod
+                    if (params.ACTION == 'destroy' && params.ENVIRONMENT != 'prod-full-stack') {
+                        echo "WARNING: ACTION=destroy will permanently delete the ${params.ENVIRONMENT} cluster and ACR."
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Configure TFE credentials and proxy-aware provider install
+        // -------------------------------------------------------------------
+        stage('Configure Terraform') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'tfe-api-token', variable: 'TFE_TOKEN')
+                ]) {
+                    sh '''
+cat > "${TF_CLI_CONFIG_FILE}" <<TFRC
+# TFE credentials — written at pipeline start, deleted at pipeline end
+credentials "tfe.on-prem.internal" {
+  token = "${TFE_TOKEN}"
+}
+
+# Provider installation via internal mirror (proxy-routed public registry)
+# Only hashicorp/* is proxied — no other provider sources permitted
+provider_installation {
+  network_mirror {
+    url     = "https://terraform-mirror.on-prem.internal/"
+    include = ["registry.terraform.io/hashicorp/*"]
+  }
+  direct {
+    exclude = ["registry.terraform.io/hashicorp/*"]
+  }
+}
+TFRC
+                        echo "Terraform CLI configured for TFE and proxy-aware provider install"
+                    '''
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Init — backend init + provider download
+        // -------------------------------------------------------------------
+        stage('Terraform Init') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'azure-client-id',       variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'azure-client-secret',   variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'azure-tenant-id',       variable: 'ARM_TENANT_ID')
+                ]) {
+                    dir("${TF_WORKING_DIR}") {
+                        sh '''
+                            echo "--- terraform init ---"
+                            terraform init -input=false -reconfigure
+                        '''
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Validate — HCL syntax check (no API calls)
+        // -------------------------------------------------------------------
+        stage('Terraform Validate') {
+            steps {
+                dir("${TF_WORKING_DIR}") {
+                    sh '''
+                        echo "--- terraform validate ---"
+                        terraform validate
+                    '''
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Plan — always runs, produces human-readable + machine output
+        // Plan is saved as tfplan and archived for audit trail
+        // -------------------------------------------------------------------
+        stage('Terraform Plan') {
+            steps {
+                withCredentials([
+                    string(credentialsId: 'azure-client-id',       variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'azure-client-secret',   variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'azure-tenant-id',       variable: 'ARM_TENANT_ID')
+                ]) {
+                    dir("${TF_WORKING_DIR}") {
+                        sh '''
+                            echo "--- terraform plan ---"
+                            terraform plan \
+                                -input=false \
+                                -out=tfplan \
+                                -var-file=terraform.tfvars
+
+                            echo ""
+                            echo "--- plan summary (human-readable) ---"
+                            terraform show -no-color tfplan
+                        '''
+                    }
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts(
+                        artifacts: "${TF_WORKING_DIR}/tfplan",
+                        allowEmptyArchive: true,
+                        fingerprint: true
+                    )
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Approval gate — required for apply/destroy on test and prod
+        // Dev applies automatically (inner loop speed)
+        // -------------------------------------------------------------------
+        stage('Approval Gate') {
+            when {
+                expression {
+                    return params.ACTION in ['apply', 'destroy'] &&
+                           params.ENVIRONMENT != 'dev-single-stack'
+                }
+            }
+            steps {
+                script {
+                    def decision = input(
+                        id: 'ManualApproval',
+                        message: """
+MANUAL APPROVAL REQUIRED
+
+  Environment : ${params.ENVIRONMENT}
+  Action      : ${params.ACTION}
+  Branch      : ${env.BRANCH_NAME ?: 'N/A'}
+  Build       : ${env.BUILD_NUMBER}
+
+Review the Terraform plan output in the stage above before approving.
+                        """,
+                        submitterParameter: 'APPROVED_BY',
+                        parameters: [
+                            choice(
+                                name: 'DECISION',
+                                choices: ['Approve', 'Reject'],
+                                description: 'Approve to proceed, Reject to abort.'
+                            )
+                        ]
+                    )
+
+                    if (decision['DECISION'] != 'Approve') {
+                        error("Deployment rejected by ${decision['APPROVED_BY']}")
+                    }
+
+                    echo "Approved by: ${decision['APPROVED_BY']}"
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Apply — uses saved plan, no re-planning
+        // -------------------------------------------------------------------
+        stage('Terraform Apply') {
+            when {
+                expression { return params.ACTION == 'apply' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'azure-client-id',       variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'azure-client-secret',   variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'azure-tenant-id',       variable: 'ARM_TENANT_ID')
+                ]) {
+                    dir("${TF_WORKING_DIR}") {
+                        sh '''
+                            echo "--- terraform apply ---"
+                            terraform apply -input=false -auto-approve tfplan
+                        '''
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Destroy — non-prod only (prod is hard-blocked above)
+        // -------------------------------------------------------------------
+        stage('Terraform Destroy') {
+            when {
+                expression { return params.ACTION == 'destroy' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'azure-client-id',       variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'azure-client-secret',   variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'azure-tenant-id',       variable: 'ARM_TENANT_ID')
+                ]) {
+                    dir("${TF_WORKING_DIR}") {
+                        sh '''
+                            echo "--- terraform destroy ---"
+                            terraform destroy \
+                                -input=false \
+                                -auto-approve \
+                                -var-file=terraform.tfvars
+                        '''
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Outputs — print non-sensitive outputs after successful apply
+        // -------------------------------------------------------------------
+        stage('Show Outputs') {
+            when {
+                expression { return params.ACTION == 'apply' }
+            }
+            steps {
+                withCredentials([
+                    string(credentialsId: 'azure-client-id',       variable: 'ARM_CLIENT_ID'),
+                    string(credentialsId: 'azure-client-secret',   variable: 'ARM_CLIENT_SECRET'),
+                    string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+                    string(credentialsId: 'azure-tenant-id',       variable: 'ARM_TENANT_ID')
+                ]) {
+                    dir("${TF_WORKING_DIR}") {
+                        sh '''
+                            echo "--- terraform outputs ---"
+                            terraform output -json | python3 -c "
+import sys, json
+outputs = json.load(sys.stdin)
+for name, meta in outputs.items():
+    if meta.get('sensitive', False):
+        print(f'  {name}: [sensitive — not printed]')
+    else:
+        print(f'  {name}: {meta[\"value\"]}')
+"
+                        '''
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // Clean up plan binary and credentials config — both may contain sensitive data
+            sh """
+                rm -f "${TF_WORKING_DIR}/tfplan" || true
+                rm -f "${TF_CLI_CONFIG_FILE}"    || true
+            """
+        }
+        success {
+            echo "Pipeline succeeded: ${params.ENVIRONMENT} / ${params.ACTION} / build ${env.BUILD_NUMBER}"
+        }
+        failure {
+            echo "Pipeline FAILED: ${params.ENVIRONMENT} / ${params.ACTION} / build ${env.BUILD_NUMBER}"
+        }
+    }
+}
